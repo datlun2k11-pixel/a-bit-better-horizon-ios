@@ -26,10 +26,20 @@ final class GameFilesDownload: NSObject, ObservableObject {
     // Same packed-ZIP limit as horizon_client::import::MAX_PACKED. Enforce
     // it during transfer, before an oversized archive fills the sandbox.
     private nonisolated static let maximumArchiveBytes: Int64 = 2 << 30
+    /// How many times a transfer that stopped on its own (a timeout, a dropped connection) is picked
+    /// up again before the player is told. A prepared tree is ~400 MB, and a phone that changes
+    /// network or sleeps mid-transfer should not start over each time.
+    private nonisolated static let retries = 4
     private var resourcesOnly = false
     private var resolvingAutomatic = false
     private var attempt = UUID()
     private var session: URLSession?
+    /// The transfer in flight, kept so a retry after a resume that failed starts from the same request.
+    private var transfer: URLRequest?
+    /// Whether the transfer in flight continues an earlier one (it asked the server for the rest).
+    private var resumed = false
+    /// How many more times a transfer that stopped on its own is picked up again.
+    private var retriesLeft = GameFilesDownload.retries
 
     init(importArchive: @escaping ImportArchive = { await Bridge.send($0) },
          automaticSource: @escaping @MainActor () async -> [String: Any] = { await Bridge.send("game-files-source") }) {
@@ -79,6 +89,13 @@ final class GameFilesDownload: NSObject, ObservableObject {
         }
         UserDefaults.standard.set(text, forKey: "gameFilesLink")
         begin(url: url, token: token.isEmpty ? nil : token)
+    }
+
+    /// Background setup: the automatic download starts once, and only while the game files are
+    /// missing. A failure stays on the card for the player to retry (`startAutomatic`).
+    func startAutomaticallyIfNeeded() async {
+        guard !automaticAttempted, !GameFolder.hasGameFiles else { return }
+        await startAutomatic()
     }
 
     /// The card's Download button: the only way a network transfer starts, since downloading is
@@ -149,6 +166,9 @@ final class GameFilesDownload: NSObject, ObservableObject {
     private func begin(url: URL, token: String?) {
         var request = URLRequest(url: url)
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        transfer = request
+        resumed = false
+        retriesLeft = Self.retries
         // A prepared tree is ~600 MB: ask for the time to finish if the player looks away.
         background = UIApplication.shared.beginBackgroundTask(withName: "Horizon game files") { [weak self] in
             let download = self
@@ -157,7 +177,15 @@ final class GameFilesDownload: NSObject, ObservableObject {
             // invalidates the session (no late answer is taken) and lets the time go.
             Task { @MainActor in download?.cancel() }
         }
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        let configuration = URLSessionConfiguration.default
+        // Issue #24: a phone that lost its network was told "Request timed out" at once. Wait for
+        // the network to come back instead of failing, and give a slow link the time between
+        // packets a ~400 MB archive needs (the default 60 s of silence is not enough on a weak
+        // connection).
+        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 6 * 60 * 60
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         self.session = session
         state = .downloading(received: 0, total: 0)
         session.downloadTask(with: request).resume()
@@ -168,6 +196,7 @@ final class GameFilesDownload: NSObject, ObservableObject {
         resolvingAutomatic = false
         session?.invalidateAndCancel()
         session = nil
+        transfer = nil
         state = .idle
         endBackground()
     }
@@ -187,9 +216,10 @@ final class GameFilesDownload: NSObject, ObservableObject {
         let generation = attempt
         session?.finishTasksAndInvalidate()
         session = nil
+        transfer = nil
         switch outcome {
         case let .failure(error):
-            state = .failed(error.localizedDescription)
+            state = .failed(Self.describeFailure(error))
             Haptics.failed()
         case let .success(file):
             defer { try? FileManager.default.removeItem(at: file) }
@@ -228,6 +258,39 @@ final class GameFilesDownload: NSObject, ObservableObject {
         let head = Array((try? handle.read(upToCount: 4)) ?? Data())
         return head.count == 4 && head[0] == 0x50 && head[1] == 0x4B
             && (head[2] == 0x03 || head[2] == 0x05 || head[2] == 0x07)
+    }
+
+    /// Whether a stopped transfer may come back: the timeouts and dropped links a phone sees when
+    /// it changes network or the screen locks. A server that answered (404, 401) is not retried.
+    private nonisolated static func isTransient(_ error: Error) -> Bool {
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return false }
+        return [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+                NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
+                NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff, NSURLErrorCallIsActive]
+            .contains(ns.code)
+    }
+
+    /// What a stopped transfer says on the card: the system's own words, or a plain one for the
+    /// failures a phone sees most.
+    private nonisolated static func describeFailure(_ error: Error) -> String {
+        if error is DownloadError { return error.localizedDescription }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return error.localizedDescription }
+        switch ns.code {
+        case NSURLErrorTimedOut:
+            return "The download timed out. Check the connection and try again: it picks up from where it stopped."
+        case NSURLErrorNotConnectedToInternet:
+            return "This device is offline. Connect to Wi-Fi and try again."
+        case NSURLErrorNetworkConnectionLost:
+            return "The connection dropped. Try again: the download picks up from where it stopped."
+        case NSURLErrorDataNotAllowed:
+            return "This network does not allow downloads. Use Wi-Fi and try again."
+        case NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorDNSLookupFailed:
+            return "The download server could not be reached. Check the connection and try again."
+        default:
+            return error.localizedDescription
+        }
     }
 
     private static func describe(_ answer: [String: Any]) -> String {
@@ -287,10 +350,30 @@ extension GameFilesDownload: URLSessionDownloadDelegate {
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        let failure: Error = task.countOfBytesReceived > Self.maximumArchiveBytes || task.countOfBytesExpectedToReceive > Self.maximumArchiveBytes
-            ? DownloadError("The archive exceeds the 2 GiB game-file limit.") : error
+        let oversized = task.countOfBytesReceived > Self.maximumArchiveBytes || task.countOfBytesExpectedToReceive > Self.maximumArchiveBytes
+        let failure: Error = oversized ? DownloadError("The archive exceeds the 2 GiB game-file limit.") : error
+        // What the server sent after the part already here, when it can send the rest.
+        let resume: Data? = oversized
+            ? nil
+            : (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         Task { @MainActor in
             guard self.session === session else { return }
+            // A connection that came and went is picked up again rather than shown as a failure:
+            // with the rest of the file, or from the start when the server cannot send a part.
+            let ns = error as NSError
+            let again = !oversized && self.retriesLeft > 0
+                && (Self.isTransient(error) || (self.resumed && ns.domain == NSURLErrorDomain))
+            if again {
+                self.retriesLeft -= 1
+                let continueFrom = !self.resumed ? resume : nil
+                self.resumed = continueFrom != nil
+                let next = continueFrom.map { session.downloadTask(withResumeData: $0) }
+                    ?? self.transfer.map { session.downloadTask(with: $0) }
+                if let next {
+                    next.resume()
+                    return
+                }
+            }
             await self.finished(.failure(failure), from: session)
         }
     }
@@ -439,7 +522,7 @@ struct GameFilesCard: View {
                 }
                 Text(total > 0
                     ? "\(Self.size(received)) of \(Self.size(total))"
-                    : "\(Self.size(received)) downloaded")
+                    : (received > 0 ? "\(Self.size(received)) downloaded" : "Connecting…"))
                     .font(Theme.mono(10)).foregroundStyle(Theme.textMuted)
             }
         case .installing:
