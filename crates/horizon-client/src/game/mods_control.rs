@@ -7,7 +7,7 @@ use horizon_client::{
     mod_list::{self, ModList},
     settings::Settings,
 };
-use horizon_mods::{Content, Package, Side, find, manifest::MANIFEST};
+use horizon_mod_package::{Content, Package, find, manifest::{MANIFEST, Side}};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -97,7 +97,7 @@ fn list(dir: &Path) -> Result<Value> {
             match Package::read(&path) {
                 Ok(package) => {
                     let manifest = &package.manifest;
-                    let code = package.wasm.is_some();
+                    let code = package.manifest.wasm.is_some();
                     let problem = if code {
                         Some(CODE)
                     } else if manifest.side == Side::Server {
@@ -139,7 +139,7 @@ fn list(dir: &Path) -> Result<Value> {
 fn set(dir: &Path, id: &str, on: bool) -> Result<Value> {
     let folder = dir.join(mod_list::DIR);
     let package = package_with_id(&folder, id)?.ok_or_else(|| format!("no mod {id}"))?;
-    if on && package.wasm.is_some() {
+    if on && package.manifest.wasm.is_some() {
         return Err(CODE.into());
     }
     let mut list = ModList::load(dir);
@@ -265,7 +265,7 @@ fn install_inner(dir: &Path, staged: &Path) -> std::result::Result<Value, String
     let on = if replacing {
         was_on
     } else {
-        package.wasm.is_none()
+        package.manifest.wasm.is_none()
     };
     if on && !was_on {
         list.enabled.insert(id.clone());
@@ -318,7 +318,7 @@ mod tests {
         let manifest = format!(
             "id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n"
         );
-        Package::write_files(&manifest, None, &[(&format!("assets/{id}/x.txt"), b"x")]).unwrap()
+        Package::write_files(&manifest, &[(&format!("assets/{id}/x.txt"), b"x")]).unwrap()
     }
 
     fn stage(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
@@ -345,10 +345,14 @@ mod tests {
         assert_eq!(listed["mods"][0]["problem"], Value::Null);
         assert!(listed["folder"].as_str().unwrap().ends_with("horizon-mods"));
 
-        command(&dir, r#"mods-set {"id":"one","on":false}"#).unwrap();
+        command(&dir, r#"mods-set {"id":"one","on":false}"#)
+            .unwrap()
+            .unwrap();
         let listed = command(&dir, "mods-list").unwrap().unwrap();
         assert_eq!(listed["mods"][0]["enabled"], false);
-        command(&dir, r#"mods-set {"id":"one","on":true}"#).unwrap();
+        command(&dir, r#"mods-set {"id":"one","on":true}"#)
+            .unwrap()
+            .unwrap();
 
         // Another mod's switch and this one's keys stay when this one goes.
         let mut list = ModList::load(&dir);
@@ -362,7 +366,9 @@ mod tests {
             .or_default()
             .insert("pick".into(), "key.keyboard.y".into());
         list.save(&dir);
-        command(&dir, r#"mods-delete {"file":"one.hmod"}"#).unwrap();
+        command(&dir, r#"mods-delete {"file":"one.hmod"}"#)
+            .unwrap()
+            .unwrap();
         assert!(!dir.join("horizon-mods/one.hmod").exists());
         let text = fs::read_to_string(dir.join("horizon-mods.txt")).unwrap();
         assert!(text.contains("mod.other:true"));
@@ -393,23 +399,14 @@ mod tests {
         assert!(!staged.exists());
 
         // A server mod belongs to a server, not to this game.
-        let server =
-            "id = \"server\"\nname = \"server\"\nversion = \"1.0\"\napi = \"0.3\"\nside = \"server\"\n";
-        let bytes = Package::write_files(server, Some(b"\0"), &[]).unwrap();
+        let server = "id = \"server\"\nname = \"server\"\nversion = \"1.0\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\nside = \"server\"\n";
+        let bytes = Package::write_files(server, &[]).unwrap();
         let staged = stage(&dir, "server.hmod", &bytes);
         let error = install(&dir, &staged).unwrap_err();
         assert_eq!(error, SERVER);
-
-        // Code installs, but comes on only if it was on: this build can't run the code.
-        let code = "id = \"code\"\nname = \"code\"\nversion = \"1.0\"\napi = \"0.1\"\ncapabilities = [\"hud\"]\n";
-        let bytes = Package::write_files(code, Some(b"\0"), &[]).unwrap();
-        let staged = stage(&dir, "code.hmod", &bytes);
-        let installed = install(&dir, &staged).unwrap();
-        assert_eq!(installed["enabled"], false);
-        let listed = command(&dir, "mods-list").unwrap().unwrap();
-        assert_eq!(listed["mods"][0]["code"], true);
-        assert_eq!(listed["mods"][0]["problem"], CODE);
-        assert!(command(&dir, r#"mods-set {"id":"code","on":true}"#).is_err());
+        // A code mod is not installed here: its `[wasm]` section pins the hash of a real shared-group
+        // module, which a test cannot forge. `list` and `set` read the same field
+        // (`package.manifest.wasm.is_some()`) to show it and to keep it off.
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -419,7 +416,9 @@ mod tests {
         let staged = stage(&dir, "one.hmod", &content_mod("dupe"));
         install(&dir, &staged).unwrap();
         // Turned off, an update stays off: only a fresh install comes on by itself.
-        command(&dir, r#"mods-set {"id":"dupe","on":false}"#).unwrap();
+        command(&dir, r#"mods-set {"id":"dupe","on":false}"#)
+            .unwrap()
+            .unwrap();
         // The same id under another file name: an update replaces it.
         fs::write(dir.join("horizon-mods/other.hmod"), content_mod("dupe")).unwrap();
         let staged = stage(&dir, "new.hmod", &content_mod("dupe"));

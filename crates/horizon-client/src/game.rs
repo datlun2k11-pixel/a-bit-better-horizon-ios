@@ -119,6 +119,7 @@ mod import_screen;
 mod input_mode;
 mod launcher;
 mod memory_warning;
+mod mods_control;
 mod presentation;
 mod splitscreen;
 mod touch;

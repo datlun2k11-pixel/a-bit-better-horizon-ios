@@ -16,11 +16,15 @@ enum Bridge {
 
     /// How long a line waits for the game's answer before the launcher gives up on it. The game reads a
     /// line on its next frame, so this is only reached by a game that stopped answering at all.
-    private static let timeout: UInt64 = 15_000_000_000
+    static let timeout: UInt64 = 15_000_000_000
+    /// How long an import waits: unpacking a prepared tree is hundreds of megabytes and thousands of
+    /// files, and answering "no answer" after 15 seconds tells a player an install that is still
+    /// running has failed. The launcher's own screen follows the import's progress meanwhile.
+    static let importTimeout: UInt64 = 30 * 60 * 1_000_000_000
 
     /// Send `line` to the game and wait for its JSON answer. A game that cannot answer gives `["error": ...]`.
     @MainActor
-    static func send(_ line: String) async -> [String: Any] {
+    static func send(_ line: String, timeout: UInt64 = Bridge.timeout) async -> [String: Any] {
         guard let submit else {
             return ["error": "no game is running under the launcher"]
         }
