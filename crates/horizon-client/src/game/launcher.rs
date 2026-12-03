@@ -243,6 +243,8 @@ fn start_import(request: horizon_ios_launcher::Request) {
         return;
     };
     let home = horizon_client::import::home();
+    // The two paths an import moves bytes between: a refusal names neither on its own (issue #31).
+    crate::boot_log!("import: {} {} into {}", command, path.display(), home.display());
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("horizon-import".into())

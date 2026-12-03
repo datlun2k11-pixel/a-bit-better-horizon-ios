@@ -41,7 +41,7 @@ final class GameFilesDownload: NSObject, ObservableObject {
     /// How many more times a transfer that stopped on its own is picked up again.
     private var retriesLeft = GameFilesDownload.retries
 
-    init(importArchive: @escaping ImportArchive = { await Bridge.send($0) },
+    init(importArchive: @escaping ImportArchive = { await Bridge.send($0, timeout: Bridge.importTimeout) },
          automaticSource: @escaping @MainActor () async -> [String: Any] = { await Bridge.send("game-files-source") }) {
         self.importArchive = importArchive
         self.automaticSource = automaticSource
@@ -534,8 +534,15 @@ struct GameFilesCard: View {
             Label(message, systemImage: "checkmark.circle.fill")
                 .font(Theme.sans(12)).foregroundStyle(Theme.ready)
         case let .failed(message):
-            Label(message, systemImage: "xmark.octagon.fill")
-                .font(Theme.sans(12)).foregroundStyle(Theme.danger)
+            // The importer names the step and the path it was refused on, which is longer than a
+            // label shows: wrap it, and let it be copied into a report.
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "xmark.octagon.fill").foregroundStyle(Theme.danger)
+                Text(message)
+                    .font(Theme.sans(12)).foregroundStyle(Theme.danger)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
