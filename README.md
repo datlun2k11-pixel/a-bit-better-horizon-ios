@@ -1,9 +1,11 @@
 # Horizon for iOS & iPadOS
 
 Minecraft: Java Edition 26.3 on iPhone and iPad, powered by [Horizon's Rust engine](https://github.com/horizon-rust/horizon).
+## This repo has archived and will continue to develop at https://github.com/vetcuongje-boop/horizon-pocket-edition-ios
 
 > [!IMPORTANT]
-> I’ll archive this repo, this version was so simplicity and full of errors, I change to develop the better one: https://github.com/vetcuongje-boop/horizon-pocket-edition-ios.
+> I’ll archive this repo, this version was so simplicity and full of errors, I’ll change to develop the better one: https://github.com/vetcuongje-boop/horizon-pocket-edition-ios.
+> my friends always available to fix many stupid bugs, it also has native mods support too!! (about 20+ native mods supported and will be more in the future), so check it out :). the choice is yours.
  
 This community mobile port combines native Metal rendering with a SwiftUI launcher built for both phone and tablet layouts. The game runs natively on the device without a Java runtime.
 
