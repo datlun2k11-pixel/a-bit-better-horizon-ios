@@ -152,9 +152,13 @@ final class GameLink: ObservableObject {
     private var phaseEpoch = UUID()
     private var queued: (id: UUID, action: () async -> [String: Any])?
     private let send: (String) async -> [String: Any]
+    /// The same line to the game for an import, which takes as long as the archive is large.
+    private let importSend: (String) async -> [String: Any]
 
-    init(send: @escaping (String) async -> [String: Any] = { await Bridge.send($0) }) {
+    init(send: @escaping (String) async -> [String: Any] = { await Bridge.send($0) },
+         importSend: @escaping (String) async -> [String: Any] = { await Bridge.send($0, timeout: Bridge.importTimeout) }) {
         self.send = send
+        self.importSend = importSend
     }
 
     var ready: Bool { phase == .title }
@@ -252,7 +256,7 @@ final class GameLink: ObservableObject {
             for zip in waiting {
                 guard let self else { return }
                 LauncherLog.write("offering \(zip.lastPathComponent) to the game's importer")
-                let answer = await self.send("import \(zip.path)")
+                let answer = await self.importSend("import \(zip.path)")
                 if let error = answer.error {
                     LauncherLog.write("\(zip.lastPathComponent) was not installed: \(error)")
                     // A leftover archive the game would not take: say why, once.

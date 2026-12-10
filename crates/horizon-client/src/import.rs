@@ -74,6 +74,63 @@ fn report_progress(files: usize, bytes: u64) {
     }
 }
 
+/// A refused file operation, named. The system says why in a handful of words ("Operation not
+/// permitted (os error 1)", issue #31), and an import makes a dozen of these operations on as many
+/// paths: which one was refused, and where, is what turns a dead end on a phone's card into
+/// something the next report can act on.
+fn refused(what: &str, path: &Path, error: io::Error) -> Box<dyn std::error::Error> {
+    format!("{what} {}: {error}", path.display()).into()
+}
+
+/// `result`, or the refused step as this module's error.
+fn step<T>(what: &str, path: &Path, result: io::Result<T>) -> Result<T> {
+    result.map_err(|error| refused(what, path, error))
+}
+
+/// A refused move between two paths, named the same way.
+fn refused_move(from: &Path, to: &Path, error: io::Error) -> Box<dyn std::error::Error> {
+    format!("Could not move {} to {}: {error}", from.display(), to.display()).into()
+}
+
+/// Take the archive away once what it holds is in place: what arrives is a copy of something that
+/// is still on the computer that sent it, and a phone does not have the room to keep both.
+///
+/// A device that refuses the removal must not turn an install that put every file in place into a
+/// failure (issue #31 showed a bare "Operation not permitted (os error 1)" on the card of an import
+/// that had finished). A leftover is set aside under a name no scan looks at, and what could not be
+/// done is said in the log. `false` means the archive is still where it was.
+fn consume(archive: &Path) -> bool {
+    let Err(error) = fs::remove_file(archive) else {
+        return true;
+    };
+    let parked = unique(&archive.with_extension("zip.imported"));
+    if fs::rename(archive, &parked).is_ok() {
+        log::warn!(
+            "Horizon: {} is installed; its archive could not be removed ({error}) and was set aside as {}",
+            archive.display(),
+            parked.display()
+        );
+        true
+    } else {
+        log::warn!(
+            "Horizon: {} is installed, but its archive {} could not be removed: {error}",
+            archive.display(),
+            archive.display()
+        );
+        false
+    }
+}
+
+/// The error for a world or a pack whose archive stayed behind although its contents were
+/// installed: the next launch's scan would install the same thing a second time.
+fn left_behind(archive: &Path) -> Box<dyn std::error::Error> {
+    format!(
+        "The files were installed, but the archive {} could not be removed; delete it so it is not installed again",
+        archive.display()
+    )
+    .into()
+}
+
 /// Whether the launch-time import was started, and whether it is still running.
 static BOOT_STARTED: AtomicBool = AtomicBool::new(false);
 static BOOT_DONE: (Mutex<bool>, Condvar) = (Mutex::new(true), Condvar::new());
@@ -199,7 +256,7 @@ pub struct HomeAccess {
 pub fn acquire_home_access(home: &Path) -> Result<HomeAccess> {
     type HomeGates = Mutex<BTreeMap<PathBuf, Weak<HomeGate>>>;
     static GATES: OnceLock<HomeGates> = OnceLock::new();
-    let home = fs::canonicalize(home)?;
+    let home = step("Could not resolve the game folder", home, fs::canonicalize(home))?;
     let gate = {
         let mut gates = GATES
             .get_or_init(Default::default)
@@ -324,6 +381,18 @@ pub fn home() -> PathBuf {
     if cfg!(target_os = "linux") && std::env::var_os("HORIZON_IMPORT_SCREEN").is_none() {
         return crate::logging::game_home();
     }
+    // On iOS the game folder is `$HOME/Documents`: `entry::into_app_sandbox` moves the working
+    // directory there and `boot_logging` writes beside it. Name it directly, so an import does not
+    // depend on what the working directory happens to be when a launcher's command arrives (issue
+    // #31: a refusal that said nothing about which of the two was being written to).
+    #[cfg(target_os = "ios")]
+    if let Some(documents) = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join("Documents"))
+        .filter(|documents| documents.is_dir())
+    {
+        return documents;
+    }
     std::env::current_dir().unwrap_or_default()
 }
 
@@ -423,10 +492,12 @@ impl Pack {
     /// Look inside an archive and say what it is, writing nothing. Only the central directory is
     /// read, so this is cheap even for a prepared tree.
     pub fn open(path: &Path) -> Result<Self> {
-        if fs::metadata(path)?.len() > MAX_PACKED {
+        if step("Could not read the archive", path, fs::metadata(path))?.len() > MAX_PACKED {
             return Err("the archive is larger than this will unpack".into());
         }
-        let archive = ZipArchive::new(File::open(path)?)?;
+        let file = step("Could not open the archive", path, File::open(path))?;
+        let archive = ZipArchive::new(file)
+            .map_err(|error| format!("{} is not a readable ZIP archive: {error}", path.display()))?;
         // `name_for_index` borrows the archive, so the list is finished before anything is read out.
         let mut names = Vec::new();
         for index in 0..archive.len() {
@@ -496,7 +567,7 @@ impl Pack {
     /// Read every entry out into `into`, which is created here. Anything that goes wrong removes
     /// `into` again: the game must never see a half tree.
     fn unpack(&mut self, into: &Path, progress: &mut dyn FnMut(usize, u64)) -> Result<(usize, u64)> {
-        fs::create_dir_all(into)?;
+        step("Could not create the folder", into, fs::create_dir_all(into))?;
         let mut files = 0;
         let mut written = 0u64;
         for index in 0..self.archive.len() {
@@ -519,13 +590,17 @@ impl Pack {
             };
             let target = into.join(relative);
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+                step("Could not create the folder", parent, fs::create_dir_all(parent))?;
             }
-            let mut out = File::create(&target)?;
+            let mut out = step("Could not create the file", &target, File::create(&target))?;
             // The limit is on bytes actually written, not on what the archive claims: a header can
             // say anything at all. The extra byte is what tells "exactly the limit" from "past it"
             // without a second pass.
-            let copied = io::copy(&mut file.take(MAX_UNPACKED - written + 1), &mut out)?;
+            let copied = step(
+                "Could not write the file",
+                &target,
+                io::copy(&mut file.take(MAX_UNPACKED - written + 1), &mut out),
+            )?;
             if written + copied > MAX_UNPACKED {
                 return failure("the archive unpacks to more than this will hold".to_owned());
             }
@@ -540,7 +615,7 @@ impl Pack {
     /// the ZIP root before the normal pack repository can see it. Copy compressed
     /// entries directly: rewriting names does not require inflating HD assets.
     fn normalize_resource_pack(&mut self, dest: &Path) -> Result<()> {
-        fs::metadata(&self.path)?;
+        step("Could not read the archive", &self.path, fs::metadata(&self.path))?;
         let mut entries = BTreeMap::new();
         for index in 0..self.archive.len() {
             let file = self.archive.by_index(index)?;
@@ -562,13 +637,17 @@ impl Pack {
             return Err("the archive has no resource pack metadata at its resource root".into());
         }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            step("Could not create the folder", parent, fs::create_dir_all(parent))?;
         }
         let temporary = unique(&dest.with_extension("zip.importing"));
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let file = step(
+            "Could not create the file",
+            &temporary,
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary),
+        )?;
         let written = (|| -> Result<()> {
             let mut output = ZipWriter::new(file);
             for (name, index) in entries {
@@ -577,8 +656,11 @@ impl Pack {
             let file = output.finish()?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temporary, dest)?;
-            fs::remove_file(&self.path)?;
+            fs::rename(&temporary, dest)
+                .map_err(|error| refused_move(&temporary, dest, error))?;
+            if !consume(&self.path) {
+                return Err(left_behind(&self.path));
+            }
             Ok(())
         })();
         if written.is_err() {
@@ -633,7 +715,8 @@ impl Pack {
     }
 
     fn install_now(mut self, home: &Path) -> Result<Installed> {
-        fs::create_dir_all(home)?;
+        crate::boot_log!("import: installing into {}", home.display());
+        step("Could not create the game folder", home, fs::create_dir_all(home))?;
         with_home_access(home, || {
             let archive = self.path.clone();
             let folder = Path::new(self.kind.folder());
@@ -657,7 +740,9 @@ impl Pack {
                     crate::boot_log!("import: installing world");
                     let dest = unique(&home.join(folder).join(&self.item));
                     let (files, bytes) = self.unpack(&dest, &mut report_progress)?;
-                    fs::remove_file(&archive)?;
+                    if !consume(&archive) {
+                        return Err(left_behind(&archive));
+                    }
                     crate::boot_log!("import: world installed");
                     (dest, files, bytes)
                 }
@@ -668,7 +753,9 @@ impl Pack {
                     let (files, bytes) = self.unpack(&scratch, &mut report_progress)?;
                     let dest = home.join(folder);
                     publish(&scratch, &dest)?;
-                    fs::remove_file(&archive)?;
+                    // The tree is in place and the game can start: an archive the device will not
+                    // let go of is set aside and said in the log, not held against the install.
+                    consume(&archive);
                     crate::boot_log!("import: game resources installed");
                     (dest, files, bytes)
                 }
@@ -698,10 +785,20 @@ fn publish(scratch: &Path, dest: &Path) -> Result<()> {
         dest.file_name().unwrap_or_default().to_string_lossy()
     ));
     let _ = fs::remove_dir_all(&previous);
-    if dest.exists() {
-        fs::rename(dest, &previous)?;
+    let aside = if dest.exists() {
+        fs::rename(dest, &previous).map_err(|error| refused_move(dest, &previous, error))?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = fs::rename(scratch, dest) {
+        // The old tree is still whole under its other name: put it back, so a refused swap leaves
+        // the game with the files it had instead of nothing until the next launch's recover.
+        if aside {
+            let _ = fs::rename(&previous, dest);
+        }
+        return Err(refused_move(scratch, dest, error));
     }
-    fs::rename(scratch, dest)?;
     horizon_core::prepared_files::invalidate(dest);
     let _ = fs::remove_dir_all(&previous);
     Ok(())
@@ -720,13 +817,14 @@ pub fn recover(home: &Path) -> Result<Option<PathBuf>> {
         let previous = home.join("resources.previous");
         if scratch.is_dir() && !dest.exists() {
             crate::boot_log!("import: recover from scratch");
-            fs::rename(&scratch, &dest)?;
+            fs::rename(&scratch, &dest).map_err(|error| refused_move(&scratch, &dest, error))?;
             horizon_core::prepared_files::invalidate(&dest);
             return Ok(Some(dest));
         }
         if !dest.exists() && previous.is_dir() {
             crate::boot_log!("import: recover from previous");
-            fs::rename(&previous, &dest)?;
+            fs::rename(&previous, &dest)
+                .map_err(|error| refused_move(&previous, &dest, error))?;
             horizon_core::prepared_files::invalidate(&dest);
             return Ok(Some(dest));
         }
@@ -766,13 +864,15 @@ fn unique(path: &Path) -> PathBuf {
 /// still a pack the player meant to install.
 fn move_file(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
+        step("Could not create the folder", parent, fs::create_dir_all(parent))?;
     }
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    fs::copy(from, to)?;
-    fs::remove_file(from)?;
+    step("Could not copy", from, fs::copy(from, to))?;
+    if !consume(from) {
+        return Err(left_behind(from));
+    }
     Ok(())
 }
 
@@ -881,8 +981,13 @@ fn write_tree(
 /// the next launch does not fail in the same place all over again.
 pub fn scan(home: &Path) -> Vec<Installed> {
     let mut installed = Vec::new();
-    let Ok(entries) = fs::read_dir(home) else {
-        return installed;
+    let entries = match fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::boot_log!("import: could not look into {}", home.display());
+            log::warn!("Horizon: could not look into {}: {error}", home.display());
+            return installed;
+        }
     };
     crate::boot_log!("import: scan started");
     for entry in entries.flatten() {

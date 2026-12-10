@@ -177,6 +177,52 @@ fn importing_archive() -> bool {
     })
 }
 
+/// `mods-list`, `mods-set`, `mods-delete` and `mods-install` (the launcher's Mods page): files in
+/// `horizon-mods` and `horizon-mods.txt`, which need no running game, so the loading phase answers
+/// them as well as the game does (issue #29: the page was told "the game is still starting").
+/// Installing runs on a worker: a mod may be tens of megabytes.
+fn mods_request(request: horizon_ios_launcher::Request) {
+    let line = request.line.clone();
+    let dir = horizon_client::import::home();
+    if line.split_whitespace().next() == Some("mods-install") {
+        let staged = match super::mods_control::install_arg(&line) {
+            Ok(path) => path,
+            Err(error) => {
+                request.answer(&json!({ "error": error }).to_string());
+                return;
+            }
+        };
+        let (sender, answers) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("horizon-mods-install".into())
+            .spawn(move || {
+                let answer = match super::mods_control::install(&dir, &staged) {
+                    Ok(value) => value.to_string(),
+                    Err(error) => json!({ "error": error }).to_string(),
+                };
+                let _ = sender.send(answer);
+            });
+        return match spawned {
+            Ok(_) => PENDING.with_borrow_mut(|p| p.push((Waiting::Control(answers), request))),
+            Err(error) => request.answer(&json!({ "error": error.to_string() }).to_string()),
+        };
+    }
+    let answer = match super::mods_control::command(&dir, &line) {
+        Ok(Some(value)) => value.to_string(),
+        Ok(None) => json!({ "error": format!("unknown mods command: {line}") }).to_string(),
+        Err(error) => json!({ "error": error.to_string() }).to_string(),
+    };
+    request.answer(&answer);
+}
+
+/// The settings a phone's launcher holds are a snapshot: after a mods command changed the files,
+/// the list the next Play loads is read again.
+fn reload_changed_mods(settings: &mut horizon_client::settings::Settings) {
+    if super::mods_control::take_dirty() {
+        super::mods_control::reload(settings, &horizon_client::import::home());
+    }
+}
+
 /// Install the archive named by `import PATH` on a worker: a prepared tree is hundreds of megabytes.
 fn start_import(request: horizon_ios_launcher::Request) {
     if importing_archive() {
@@ -197,6 +243,8 @@ fn start_import(request: horizon_ios_launcher::Request) {
         return;
     };
     let home = horizon_client::import::home();
+    // The two paths an import moves bytes between: a refusal names neither on its own (issue #31).
+    crate::boot_log!("import: {} {} into {}", command, path.display(), home.display());
     let (sender, receiver) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("horizon-import".into())
@@ -298,6 +346,7 @@ impl Game<'_> {
                 }
                 "launcher-session" => session_request(request),
                 "launcher-world" => self.launcher_world(request),
+                "mods-list" | "mods-set" | "mods-delete" | "mods-install" => mods_request(request),
                 _ => {
                     let (reply, answers) = mpsc::channel();
                     let line = request.line.clone();
@@ -307,6 +356,7 @@ impl Game<'_> {
             }
         }
         // Game files that arrive while the game runs are read on its next start.
+        reload_changed_mods(&mut self.settings);
         deliver();
     }
 
@@ -541,6 +591,7 @@ impl Loading {
                 }
                 "import" | "import-game-files" => start_import(request),
                 "launcher-session" => session_request(request),
+                "mods-list" | "mods-set" | "mods-delete" | "mods-install" => mods_request(request),
                 "options-get" | "options-set" => {
                     let answer = self.launcher_options(&request.line);
                     request.answer(&answer.to_string());
@@ -575,6 +626,7 @@ impl Loading {
                 }
             }
         }
+        reload_changed_mods(&mut self.settings);
         if deliver() && self.importing() && !horizon_ios_launcher::cancellation_requested() {
             self.files_arrived()?;
         }
